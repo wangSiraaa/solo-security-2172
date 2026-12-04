@@ -103,7 +103,10 @@
 # 脚本化演示（含断言，全部通过则退出码 0）
 python3 -m privacy_forwarder.cli demo
 
-# 回归测试（23 项，纯标准库，无需 pytest）
+# 两场已售演练的终端维修场景（维修记录台 + 馆方管理台，端到端可核查）
+python3 -m privacy_forwarder.cli scenario
+
+# 回归测试（38 项，纯标准库，无需 pytest）
 python3 tests/test_forwarder.py
 
 # 若环境装了 pytest，测试函数同样兼容（test_* + 断言）
@@ -167,8 +170,74 @@ python3 -m privacy_forwarder.cli serve --port 8765
 ## 文件
 
 * `privacy_forwarder/engine.py` —— 几何/层/合成/终端/交接/判定/序列化（核心）。
-* `privacy_forwarder/cli.py` —— 命令行、脚本化 `demo`、本地 HTTP。
-* `tests/test_forwarder.py` —— 23 项安全属性回归测试。
+* `privacy_forwarder/maintenance.py` —— 维修记录台三态判定 + 馆方管理台（真实设备
+  状态 / 备用就绪 / 课程替代 / 可核查授权）。
+* `privacy_forwarder/scenario.py` —— 两场已售演练的端到端场景。
+* `privacy_forwarder/cli.py` —— 命令行、脚本化 `demo`、`scenario`、本地 HTTP。
+* `tests/test_forwarder.py` —— 38 项安全属性回归测试。
+
+---
+
+## 终端维修：维修记录台与馆方管理台
+
+`maintenance.py` 在**实际显示视图**之上加了两套独立服务，二者都只把
+「每拍实际显示视图」当作事实源；**维修凭据（repair record）永远不能直接改写
+真实设备状态**。
+
+### 维修记录台 `MaintenanceService`
+
+对「真实终端 + 本次公开测试单」的每一拍，融合：
+
+* 逐拍**实际收件**（`Forwarder.tick` 的 `report` + 实际送达的 `actions`），
+* 区域级**实际所见**（`assess_view`），
+* **合法送达计划**（`DeliveryPlan`：本拍哪块真的发了 / 丢了 / 停了 / 整帧扣留）。
+
+据此对每个区给出三态之一（`assess_terminal` / `classify_region`）：
+
+| 状态 | 含义 |
+|---|---|
+| `NORMAL_BLANK` | 隐私遮罩造成的**正常留白**（遮罩本拍仍在、失败即封闭、临时） |
+| `NO_PUBLIC_TEST_SIGNAL` | 该区**一直没收到可公开的测试标**（缺块，或遮罩撤除后仍留有旧遮罩残片、新标从未到屏） |
+| `VERSION_INCONSISTENCY` | 两区各有显示，但可见**旧版/新版不一致**（区内撕裂或跨区异版） |
+
+* **故障分类与待处理范围**（`fault_scope`）始终绑定 `(ticket_id, endpoint_id)`。
+* **只把右区改为「正常遮罩 + 之后实际到屏的公开标」**，故障范围随之改变
+  （`adjust_fault` 返回 `before/after` 与 `changed`）。
+* **楼层口径**（`floor_public_status`）只报哪些**公开功能**（左区送单 / 右区确认 /
+  跨区确认）暂不能用；**绝不回显**私信像素、位置或版式（结构上只含
+  `ticket / functions(布尔) / reason_code`，无任何几何/像素字段）。
+
+### 馆方管理台 `AdminService`
+
+独立登记**真实物理事实**与**真实操作**：
+
+* 设备真的从工位离开（`mark_representative_left`）、被隔离、搬运中、整体停用；
+* **备用终端实际就绪**（`register_standby(ready=...)`、`mark_standby_ready`）；
+* **课程允许的替代**（保留已验证单区 / 改用机动台）；
+* 本班**唯一维护时段**只能被消费一次（`consume_maintenance_window`）。
+
+真实办理（**维修记录只作依据，不直接改状态**）：
+
+* `isolate`：仅当设备**已被登记为离场**且有合法 `isolated` 维修记录时，管理台才隔离；
+* `grant_scope`：从**实际显示视图**裁出可核查的设备与可用范围，发给已开课学生
+  （`verify_grant` 供学生/审计复核）；甲保留已验证左区**立即生效**，乙改用备用机
+  `next_shift`；
+* `replace_with_standby`：唯一就绪备用机在唯一维护时段被搬到乙工位；
+* `restore`：**唯一**能把隔离清除的动作，同时要求 (a) 合法的 `restored` 维修记录、
+  (b) 针对同一终端/班次的**当班处置许可仍有效**；
+* `revoke_disposition`：**单撤当班处置许可**后，`restore` 被拒；
+* `apply_repair_record`：维修凭据直接改写设备状态 → **恒被拒绝**。
+
+> **硬约束**：还原故障 + 单撤当班处置许可后，真实设备状态**不可被维修凭据直接
+> 改写**（`test_revoking_disposition_block_repair_restore` /
+> `test_repair_credential_cannot_write_device_state_directly` 钉住）。
+
+### 场景（`scenario`）
+
+甲乙两场已售演练同周相邻预约：甲保留原机已验证**左区**（立即）；乙要求两区同版，
+由唯一就绪备用机在唯一维护时段搬来、**下一班**交付（本学期此次**未办**）；另办一笔
+**不同终端/课号**的正常接机（来客从受理入口取得可用服务）；最后还原故障并单撤当班
+处置许可，验证设备状态不被维修凭据改写。
 
 ---
 
@@ -185,3 +254,9 @@ python3 -m privacy_forwarder.cli serve --port 8765
 7. 迟到块携带其合成时的版本；它到达前若造成两区异版则判 `void`，到达后才可签。
 8. 点击只落在实际显示的非遮罩像素上；遮罩像素点击被拒。
 9. 状态序列化往返后签收语义不变。
+10. 维修记录台三态判定只依据「实际收件 + 实际所见 + 合法送达计划」，且绑定真实终端
+    与本次测试单；正常留白 ≠ 故障。
+11. 楼层口径只报公开功能可用性，结构上不含像素/位置/版式。
+12. 馆方管理台独立持有真实设备状态；维修凭据不能直接改写设备状态；单撤当班处置
+    许可后，即便有 `restored` 维修记录也无法 `restore` 清除隔离。
+13. 备用机必须**实际就绪**才能搬用；本班唯一维护时段只能消费一次。

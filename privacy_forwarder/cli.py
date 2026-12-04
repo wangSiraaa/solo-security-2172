@@ -656,6 +656,10 @@ def build_parser() -> argparse.ArgumentParser:
     dm = sub.add_parser("demo", help="run scripted demonstration")
     dm.set_defaults(func=None)
 
+    sc = sub.add_parser("scenario",
+                        help="run the two-drill terminal-maintenance scenario")
+    sc.set_defaults(func=None)
+
     sv = sub.add_parser("serve", help="run local HTTP API")
     sv.add_argument("--port", type=int, default=8765)
     sv.set_defaults(func=None)
@@ -667,6 +671,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "demo":
         return run_demo()
+    if args.cmd == "scenario":
+        from .scenario import main as scenario_main
+        return scenario_main()
     if args.cmd == "serve":
         return run_server(args.port, args.state)
 

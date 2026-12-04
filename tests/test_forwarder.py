@@ -471,6 +471,268 @@ def test_http_api_smoke():
 
 
 # --------------------------------------------------------------------------- #
+# 9. maintenance desk & admin service (terminal-scoped, ticket-scoped)
+# --------------------------------------------------------------------------- #
+
+from privacy_forwarder.maintenance import (
+    AdminError,
+    AdminService,
+    EFFECT_IMMEDIATE,
+    EFFECT_NEXT_SHIFT,
+    MaintenanceService,
+    NORMAL_BLANK,
+    NO_PUBLIC_TEST_SIGNAL,
+    REGION_OK,
+    REPAIR_ISOLATED,
+    REPAIR_RESTORED,
+    VERSION_INCONSISTENCY,
+    assess_terminal,
+    fault_scope,
+    floor_public_status,
+)
+
+
+def _faulted_original():
+    """The brief's original terminal: L truly shows the public 乙 marker;
+    R first a privacy mask (normal blank), then a dropped new marker."""
+    fw = fresh(("甲单", "甲单"))
+    fw.tick([])                                  # tick1 甲/甲
+    fw.composer.set_base("L", "乙单", "#fdecef")
+    fw.composer.set_base("R", "乙单", "#fdecef")
+    dest = fw.regions["R"].tile_rect(*fw.regions["R"].dest_tile())
+    fw.composer.set_privacy("dm", dest)
+    fw.delivery.mode = {"L": "deliver", "R": "deliver"}
+    fw.tick([])                                  # tick2 mask -> normal blank
+    fw.composer.remove_privacy("dm")
+    fw.delivery.mode = {"L": "deliver", "R": "drop"}
+    r3 = fw.tick([])                             # tick3 stale mask residue
+    return fw, r3
+
+
+def test_maintenance_distinguishes_three_way():
+    fw, r3 = _faulted_original()
+    a = assess_terminal("T", "EP", r3, fw, {"L": "乙单", "R": "乙单"})
+    assert a["regions"]["L"]["status"] == REGION_OK
+    assert a["regions"]["R"]["status"] == NO_PUBLIC_TEST_SIGNAL
+
+
+def test_maintenance_normal_blank_when_mask_still_drawn():
+    fw = fresh(("甲单", "甲单"))
+    fw.tick([])
+    fw.composer.set_base("L", "乙单", "#fdecef")
+    fw.composer.set_base("R", "乙单", "#fdecef")
+    dest = fw.regions["R"].tile_rect(*fw.regions["R"].dest_tile())
+    fw.composer.set_privacy("dm", dest)
+    fw.delivery.mode = {"L": "deliver", "R": "deliver"}
+    r = fw.tick([])
+    a = assess_terminal("T", "EP", r, fw, {"L": "乙单", "R": "乙单"})
+    assert a["regions"]["R"]["status"] == NORMAL_BLANK
+    assert a["overall"] == NORMAL_BLANK
+
+
+def test_maintenance_flags_version_inconsistency():
+    fw = fresh(("乙单", "甲单"))
+    r = fw.tick([])
+    a = assess_terminal("T", "EP", r, fw, {"L": "乙单", "R": "乙单"})
+    assert a["regions"]["R"]["status"] == VERSION_INCONSISTENCY
+    assert a["overall"] == VERSION_INCONSISTENCY
+
+
+def test_stale_redaction_residue_is_no_signal_not_normal_blank():
+    # The composer no longer draws any privacy, but the endpoint still holds the
+    # mask from an earlier tick (R was dropped): the classifier must call this a
+    # MISSING public signal, not a normal blank -- and it does so from the
+    # actual tiles' fresh/stale status, not from the composer's layer state.
+    fw = fresh(("甲单", "甲单"))
+    fw.tick([])
+    fw.composer.set_base("L", "乙单", "#fdecef")
+    fw.composer.set_base("R", "乙单", "#fdecef")
+    dest = fw.regions["R"].tile_rect(*fw.regions["R"].dest_tile())
+    fw.composer.set_privacy("dm", dest)
+    fw.tick([])                                   # R redaction is fresh here
+    fw.composer.remove_privacy("dm")              # privacy lifted in composer
+    fw.delivery.mode = {"L": "deliver", "R": "drop"}
+    r = fw.tick([])                               # R keeps three: no freshness
+    a = assess_terminal("T", "EP", r, fw, {"L": "乙单", "R": "乙单"})
+    assert a["regions"]["R"]["fresh_redactions"] == 0
+    assert a["regions"]["R"]["stale_redactions"] > 0
+    assert a["regions"]["R"]["status"] == NO_PUBLIC_TEST_SIGNAL
+
+
+def test_scope_bound_to_terminal_and_ticket():
+    fw, r3 = _faulted_original()
+    a = assess_terminal("T-A", "EP-ORIG", r3, fw, {"L": "乙单", "R": "乙单"})
+    scope = fault_scope(a)
+    assert scope["terminal"] == "EP-ORIG"
+    assert scope["ticket"] == "T-A"
+    assert scope["faulty_regions"] == ["R"]
+    assert scope["healthy_regions"] == ["L"]
+
+
+def test_floor_report_has_no_pixels_positions_or_layout():
+    fw, r3 = _faulted_original()
+    a = assess_terminal("T-A", "EP-ORIG", r3, fw, {"L": "乙单", "R": "乙单"})
+    floor = floor_public_status([a])
+
+    # structural check: every reported terminal entry may only carry the
+    # ticket, per-function booleans, and a coarse reason code.
+    for t in floor["terminals"].values():
+        assert set(t.keys()) == {"ticket", "functions", "reason_code"}
+        assert all(isinstance(v, bool) for v in t["functions"].values())
+    for u in floor["unavailable_functions"]:
+        assert set(u.keys()) == {"ticket", "terminal", "function"}
+    # no geometry / pixel / layout vocabulary anywhere in the projection
+    blob = repr(floor).lower()
+    for forbidden in ("tiles", "positions", "layout", "colour", "color",
+                      "pixel", "rect", "x=", "y="):
+        assert forbidden not in blob, f"floor report leaked {forbidden!r}"
+    assert floor["terminals"]["EP-ORIG"]["functions"]["public_left_send"] is True
+    assert floor["terminals"]["EP-ORIG"]["functions"]["public_right_confirm"] is False
+
+
+def test_adjust_fault_changes_scope():
+    from privacy_forwarder.maintenance import adjust_fault
+    fw, r3 = _faulted_original()
+    maint = MaintenanceService()
+    maint.observe("T-A", "EP-ORIG", r3, fw, {"L": "乙单", "R": "乙单"})
+    fw.delivery.mode = {"L": "deliver", "R": "deliver"}   # fix R: real marker
+    res = adjust_fault(maint, "T-A", "EP-ORIG", fw, {"L": "乙单", "R": "乙单"})
+    assert res["before"]["faulty_regions"] == ["R"]
+    assert res["after"]["faulty_regions"] == []
+    assert res["changed"] is True
+
+
+def test_admin_isolate_requires_physical_away():
+    admin = AdminService()
+    admin.register_terminal("EP", station="s")
+    rec = {"kind": REPAIR_ISOLATED}
+    try:
+        admin.isolate("EP", rec)
+        assert False, "isolate from at_station must be refused"
+    except AdminError:
+        pass
+    admin.mark_representative_left("EP")
+    assert admin.isolate("EP", rec)["state"] == "isolated"
+
+
+def test_admin_restore_needs_active_disposition():
+    admin = AdminService()
+    admin.register_terminal("EP", station="s")
+    admin.mark_representative_left("EP")
+    admin.isolate("EP", {"kind": REPAIR_ISOLATED})
+    admin.grant_disposition("EP", "S1")
+    assert admin.restore("EP", {"kind": REPAIR_RESTORED}, "S1")["state"] == "at_station"
+
+
+def test_revoking_disposition_block_repair_restore():
+    # 「还原故障，单撤现场管理员的当班处置许可，真实设备状态不可被维修凭据改写」
+    admin = AdminService()
+    admin.register_terminal("EP", station="s")
+    admin.mark_representative_left("EP")
+    admin.isolate("EP", {"kind": REPAIR_ISOLATED})
+    admin.grant_disposition("EP", "S1")
+    admin.restore("EP", {"kind": REPAIR_RESTORED}, "S1")   # restore to service
+    # fault reverts: rep leaves again, device isolated again
+    admin.mark_representative_left("EP", "fault reverted")
+    admin.isolate("EP", {"kind": REPAIR_ISOLATED})
+    state_before = admin.device_state("EP")
+    admin.revoke_disposition("withdrawn")
+    try:
+        admin.restore("EP", {"kind": REPAIR_RESTORED}, "S1")
+        assert False, "restore after revocation must be refused"
+    except AdminError:
+        pass
+    assert admin.device_state("EP") == state_before == "isolated"
+
+
+def test_repair_credential_cannot_write_device_state_directly():
+    admin = AdminService()
+    admin.register_terminal("EP", station="s")
+    try:
+        admin.apply_repair_record("EP", {"kind": REPAIR_RESTORED})
+        assert False, "a repair credential must never write physical state"
+    except AdminError:
+        pass
+    assert admin.device_state("EP") == "at_station"
+
+
+def test_admin_scope_grant_from_actual_view_only():
+    fw = fresh(("乙单", "甲单"))       # R visibly old 甲单 -> not grantable as 乙
+    r = fw.tick([])
+    a = assess_terminal("T", "EP", r, fw, {"L": "乙单", "R": "乙单"})
+    admin = AdminService()
+    admin.register_terminal("EP", station="s")
+    # L is verifiably usable at 乙单 -> grantable
+    g = admin.grant_scope("EP", "L", "乙单", "C", "T", ["stu"], a)
+    assert AdminService.verify_grant(g, "EP", "L", "乙单") is True
+    # cross requires R, which is not usable -> must be refused
+    try:
+        admin.grant_scope("EP", "cross", "乙单", "C", "T", ["stu"], a)
+        assert False, "cross grant over an inconsistent visible view must fail"
+    except AdminError:
+        pass
+
+
+def test_standby_must_be_actually_ready():
+    admin = AdminService()
+    admin.register_standby("SB", ready=True)
+    admin.register_maintenance_window("S1")
+    admin.replace_with_standby("SB", {"endpoint_id": "SB"}, shift="S1",
+                               station="s")
+    assert admin.device_state("SB") == "at_station"
+    # a not-ready standby is refused
+    admin2 = AdminService()
+    admin2.register_standby("SB2", ready=False)
+    admin2.register_maintenance_window("S1")
+    try:
+        admin2.replace_with_standby("SB2", {"endpoint_id": "SB2"}, shift="S1")
+        assert False, "not-ready standby must be refused"
+    except AdminError:
+        pass
+
+
+def test_single_maintenance_window_used_once():
+    admin = AdminService()
+    admin.register_maintenance_window("S1")
+    admin.consume_maintenance_window("S1", "乙")
+    assert admin.window_available("S1") is False
+    try:
+        admin.consume_maintenance_window("S1", "丙")
+        assert False, "a class has only one maintenance window"
+    except AdminError:
+        pass
+
+
+def test_scenario_end_to_end():
+    from privacy_forwarder.scenario import run_scenario
+    sc = run_scenario()
+    # three-way classification present
+    assert sc["classification"]["tick3_region_statuses"]["L"] == REGION_OK
+    assert sc["classification"]["tick3_region_statuses"]["R"] == NO_PUBLIC_TEST_SIGNAL
+    # scope bound and shrinks when the fault is exchanged
+    assert sc["scope_faulted"]["ticket"] == "T-A-LEFT"
+    assert sc["scope_faulted"]["faulty_regions"] == ["R"]
+    assert sc["scope_changed"]["changed"] is True
+    assert sc["scope_changed"]["after"]["faulty_regions"] == []
+    # admin: verified left (immediate) + standby (next shift), both verifiable
+    assert sc["grant_A"]["effective"] == EFFECT_IMMEDIATE
+    assert sc["grant_A"]["region"] == "L"
+    assert sc["grant_B"]["effective"] == EFFECT_NEXT_SHIFT
+    assert sc["grant_A_verifiable"] and sc["grant_B_verifiable"]
+    assert sc["window_reuse_refused"] is True
+    assert sc["course_undone"]["course_id"] == "乙"
+    # separate intake on a different terminal & course is a real service
+    assert sc["grant_intake_verifiable"] is True
+    assert sc["grant_intake"]["endpoint_id"] == "EP-INTAKE"
+    # revoked disposition blocks repair-credential restore; state intact
+    rt = sc["restore_test"]
+    assert rt["restore_after_revoke"]["refused"] is True
+    assert rt["direct_apply_after_revoke"]["refused"] is True
+    assert rt["device_state_intact"] is True
+    assert rt["final_state"] == "isolated"
+
+
+# --------------------------------------------------------------------------- #
 
 ALL = [
     ("privacy_redaction_is_fail_closed", test_privacy_redaction_is_fail_closed),
@@ -496,6 +758,21 @@ ALL = [
     ("late_block_carries_intended_version_and_resolves_torn_state", test_late_block_carries_intended_version_and_resolves_torn_state),
     ("state_roundtrip_preserves_view_and_decisions", test_state_roundtrip_preserves_view_and_decisions),
     ("http_api_smoke", test_http_api_smoke),
+    ("maintenance_distinguishes_three_way", test_maintenance_distinguishes_three_way),
+    ("maintenance_normal_blank_when_mask_still_drawn", test_maintenance_normal_blank_when_mask_still_drawn),
+    ("maintenance_flags_version_inconsistency", test_maintenance_flags_version_inconsistency),
+    ("stale_redaction_residue_is_no_signal_not_normal_blank", test_stale_redaction_residue_is_no_signal_not_normal_blank),
+    ("scope_bound_to_terminal_and_ticket", test_scope_bound_to_terminal_and_ticket),
+    ("floor_report_has_no_pixels_positions_or_layout", test_floor_report_has_no_pixels_positions_or_layout),
+    ("adjust_fault_changes_scope", test_adjust_fault_changes_scope),
+    ("admin_isolate_requires_physical_away", test_admin_isolate_requires_physical_away),
+    ("admin_restore_needs_active_disposition", test_admin_restore_needs_active_disposition),
+    ("revoking_disposition_block_repair_restore", test_revoking_disposition_block_repair_restore),
+    ("repair_credential_cannot_write_device_state_directly", test_repair_credential_cannot_write_device_state_directly),
+    ("admin_scope_grant_from_actual_view_only", test_admin_scope_grant_from_actual_view_only),
+    ("standby_must_be_actually_ready", test_standby_must_be_actually_ready),
+    ("single_maintenance_window_used_once", test_single_maintenance_window_used_once),
+    ("scenario_end_to_end", test_scenario_end_to_end),
 ]
 
 

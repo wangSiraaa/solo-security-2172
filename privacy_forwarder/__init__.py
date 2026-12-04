@@ -21,6 +21,22 @@ from .engine import (
     tile_key,
 )
 
+from .maintenance import (
+    AdminError,
+    AdminService,
+    MaintenanceError,
+    MaintenanceService,
+    NORMAL_BLANK,
+    NO_PUBLIC_TEST_SIGNAL,
+    REGION_OK,
+    VERSION_INCONSISTENCY,
+    adjust_fault,
+    assess_terminal,
+    classify_region,
+    fault_scope,
+    floor_public_status,
+)
+
 __all__ = [
     "REDACTION_COLOR",
     "SOURCE_PRIVACY",
@@ -42,4 +58,17 @@ __all__ = [
     "frame_has_redaction",
     "split_key",
     "tile_key",
+    "AdminError",
+    "AdminService",
+    "MaintenanceError",
+    "MaintenanceService",
+    "NORMAL_BLANK",
+    "NO_PUBLIC_TEST_SIGNAL",
+    "REGION_OK",
+    "VERSION_INCONSISTENCY",
+    "adjust_fault",
+    "assess_terminal",
+    "classify_region",
+    "fault_scope",
+    "floor_public_status",
 ]
